@@ -63,7 +63,7 @@ class DiaryServiceSaveValidationTest {
     }
 
     private static SaveDiaryRequest request(String date, String status, ActivityDto... activities) {
-        return new SaveDiaryRequest("1", date, status, "맑음", null, "양호", null, List.of(activities), "", null);
+        return new SaveDiaryRequest("1", date, status, "맑음", null, "양호", null, List.of(activities), "", null, null);
     }
 
     private void assertBadRequest(SaveDiaryRequest req, String message) {

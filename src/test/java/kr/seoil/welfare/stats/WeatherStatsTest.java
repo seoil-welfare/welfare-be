@@ -76,7 +76,7 @@ class WeatherStatsTest {
         ActivityDto activity = new ActivityDto(null, "10:00", "11:00", List.of("예술활동"), null, "활동",
                 List.of("선택지 제공"), null, List.of("적극적 참여"), null, List.of(), null, behaviors > 0,
                 behaviors > 0 ? List.of(new BehaviorDto("selfHarm", items, null)) : List.of());
-        return new SaveDiaryRequest("1", date, status, weather, temperature, "양호", null, List.of(activity), "", null);
+        return new SaveDiaryRequest("1", date, status, weather, temperature, "양호", null, List.of(activity), "", null, null);
     }
 
     DiaryResponse save(SaveDiaryRequest request) {
@@ -89,7 +89,7 @@ class WeatherStatsTest {
         assertThat(diaries.get(saved.id()).temperature()).isEqualTo("WARM");
 
         SaveDiaryRequest cleared = new SaveDiaryRequest("1", "2026-11-02", "completed", "맑음", " ", "양호", null,
-                diary("2026-11-02", "completed", "맑음", null, 0).activities(), "", saved.updatedAt());
+                diary("2026-11-02", "completed", "맑음", null, 0).activities(), "", null, saved.updatedAt());
         tx.execute(s -> diaries.update(saved.id(), cleared, 1));
         assertThat(diaries.get(saved.id()).temperature()).isNull();
     }
