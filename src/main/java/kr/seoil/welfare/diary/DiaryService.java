@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 import kr.seoil.welfare.auth.AuthService;
 import kr.seoil.welfare.common.ApiException;
@@ -20,6 +21,7 @@ import kr.seoil.welfare.common.Roles;
 import kr.seoil.welfare.diary.Catalog.BehaviorItem;
 import kr.seoil.welfare.diary.Catalog.Item;
 import kr.seoil.welfare.diary.Catalog.Kind;
+import kr.seoil.welfare.diary.DiaryRepository.ExtraRow;
 import kr.seoil.welfare.diary.DiaryRepository.LockedLog;
 import kr.seoil.welfare.diary.DiaryRepository.LogRow;
 import kr.seoil.welfare.diary.DiaryRepository.NewPick;
@@ -75,6 +77,8 @@ public class DiaryService {
     private static final List<Kind> MULTI = List.of(Kind.PARTICIPATION, Kind.PRE_SUPPORT, Kind.REACTION, Kind.POSITIVE_SUPPORT);
     /** '기타' 직접 입력 최대 글자 수 (DB VARCHAR(200)) */
     private static final int ETC_MAX = 200;
+    /** 추가 항목 한 칸에 적을 수 있는 글자 수 */
+    private static final int EXTRA_MAX = 2000;
 
     private final DiaryRepository repo;
     private final Catalog catalog;
@@ -161,6 +165,7 @@ public class DiaryService {
         long logId = repo.insertLog(c.clientId, c.date, c.status, c.weather.id(), c.temperature, c.condition.id(),
                 c.conditionEtc, c.remark, actorId);
         insertActivities(logId, c.activities);
+        repo.insertExtras(logId, c.extras);
 
         // 규칙 5: 작성 완료로 바로 저장하면 '등록' 소식
         if ("completed".equals(c.status)) {
@@ -201,6 +206,9 @@ public class DiaryService {
         // 규칙 4: 활동 통째로 교체
         repo.deleteRecords(logId);
         insertActivities(logId, c.activities);
+        // 추가 항목 값도 통째로 교체
+        repo.deleteExtras(logId);
+        repo.insertExtras(logId, c.extras);
 
         DiaryResponse saved = get(String.valueOf(logId));
         // 규칙 5: 완료 일지를 그대로 다시 저장했으면 방금 쓴 것을 되돌린다 (수정자·수정 시각·소식 모두 그대로)
@@ -284,6 +292,7 @@ public class DiaryService {
                 && a.condition().equals(b.condition())
                 && Objects.equals(a.conditionOther(), b.conditionOther())
                 && a.notes().equals(b.notes())
+                && a.extraFields().equals(b.extraFields())
                 && withoutIds(a.activities()).equals(withoutIds(b.activities()));
     }
 
@@ -301,7 +310,8 @@ public class DiaryService {
 
     /** 검사를 통과한 저장용 값 */
     private record Checked(long clientId, LocalDate date, String status, Item weather, String temperature, Item condition,
-                           String conditionEtc, String remark, List<CheckedActivity> activities) {
+                           String conditionEtc, String remark, List<CheckedActivity> activities,
+                           Map<Long, String> extras) {
     }
 
     /** 검사를 통과한 활동 1개 */
@@ -354,7 +364,32 @@ public class DiaryService {
         }
         return new Checked(parseId(req.userId(), "이용자"), date, req.status(),
                 weather, temperature == null ? null : temperature.name(), condition, conditionEtc,
-                trimToNull(req.notes()), activities);
+                trimToNull(req.notes()), activities, checkExtras(req.extraFields()));
+    }
+
+    /**
+     * 추가 항목 값 검사 → { 항목 번호: 앞뒤 공백을 뺀 글 }. 빈 값은 뺀다.
+     * 숨긴 항목도 받는다 (숨기기 전에 쓰던 일지를 이어서 저장할 수 있게). 없는 항목 번호면 400
+     */
+    private Map<Long, String> checkExtras(Map<String, String> raw) {
+        Map<Long, String> values = new TreeMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return values;
+        }
+        for (Map.Entry<String, String> e : raw.entrySet()) {
+            String value = trimToNull(e.getValue());
+            if (value == null) {
+                continue;
+            }
+            if (value.length() > EXTRA_MAX) {
+                throw ApiException.badRequest("추가 항목은 한 칸에 " + EXTRA_MAX + "자까지 쓸 수 있어요.");
+            }
+            values.put(parseId(e.getKey() == null ? "" : e.getKey(), "추가 항목"), value);
+        }
+        if (!values.isEmpty() && !repo.extraFieldIds().containsAll(values.keySet())) {
+            throw ApiException.badRequest("없는 추가 항목이 있어요. 화면을 새로고침한 뒤 다시 저장해 주세요.");
+        }
+        return values;
     }
 
     private CheckedActivity checkActivity(ActivityDto a, boolean completed, List<String> behaviorProblems) {
@@ -526,7 +561,13 @@ public class DiaryService {
             behaviorPicks = groupByRecord(repo.findPicks("record_behavior", "item_id", recordIds));
         }
 
-        // 3) 일지마다 응답 만들기
+        // 3) 추가 항목 값을 일지별로 묶기
+        Map<Long, Map<String, String>> extrasByLog = new HashMap<>();
+        for (ExtraRow row : repo.findExtras(logs.stream().map(LogRow::id).toList())) {
+            extrasByLog.computeIfAbsent(row.logId(), k -> new TreeMap<>()).put(String.valueOf(row.fieldId()), row.value());
+        }
+
+        // 4) 일지마다 응답 만들기
         List<DiaryResponse> result = new ArrayList<>();
         for (LogRow log : logs) {
             List<ActivityDto> activities = new ArrayList<>();
@@ -548,6 +589,7 @@ public class DiaryService {
                     log.conditionEtc(),
                     activities,
                     log.remark() == null ? "" : log.remark(),          // 프론트는 notes를 문자열로 기대
+                    extrasByLog.getOrDefault(log.id(), Map.of()),
                     iso(log.createdAt()),
                     iso(log.updatedAt())));
         }
