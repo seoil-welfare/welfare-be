@@ -6,7 +6,10 @@ import java.sql.Types;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -24,7 +27,7 @@ public class DiaryRepository {
 
     /** daily_log 한 줄 */
     public record LogRow(long id, long clientId, LocalDate date, String status,
-                         short weatherId, short conditionId, String conditionEtc, String remark,
+                         short weatherId, String temperature, short conditionId, String conditionEtc, String remark,
                          long createdBy, Long updatedBy, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
@@ -41,6 +44,10 @@ public class DiaryRepository {
     public record NewPick(short itemId, String etcText) {
     }
 
+    /** daily_log_extra 한 줄: 어느 일지의 어느 추가 항목에 무엇을 적었는지 */
+    public record ExtraRow(long logId, long fieldId, String value) {
+    }
+
     /** 수정 전에 잠가서 읽는 일지 정보 (createdBy = 처음 쓴 직원, 작성 중 일지 수정 권한 확인용) */
     public record LockedLog(String status, long clientId, LocalDate date, long createdBy) {
     }
@@ -50,7 +57,7 @@ public class DiaryRepository {
                              long clientId, LocalDate date) {
     }
 
-    private static final String LOG_COLUMNS = "log_id, client_id, log_date, status, weather_id, condition_id,"
+    private static final String LOG_COLUMNS = "log_id, client_id, log_date, status, weather_id, temperature, condition_id,"
             + " condition_etc, remark, created_by, updated_by, created_at, updated_at";
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -100,6 +107,18 @@ public class DiaryRepository {
                 (rs, n) -> new PickRow(rs.getLong("record_id"), rs.getShort("item_id"), rs.getString("etc_text")));
     }
 
+    /** 여러 일지의 추가 항목 값을 한 번에 */
+    public List<ExtraRow> findExtras(Collection<Long> logIds) {
+        return jdbc.query("SELECT log_id, field_id, value FROM daily_log_extra WHERE log_id IN (:ids)",
+                new MapSqlParameterSource("ids", logIds),
+                (rs, n) -> new ExtraRow(rs.getLong("log_id"), rs.getLong("field_id"), rs.getString("value")));
+    }
+
+    /** 있는 추가 항목 번호 전부 (숨긴 것 포함) */
+    public Set<Long> extraFieldIds() {
+        return new HashSet<>(jdbc.queryForList("SELECT field_id FROM extra_field", new MapSqlParameterSource(), Long.class));
+    }
+
     /** 이용자가 있는지 */
     public boolean clientExists(long clientId) {
         Integer count = jdbc.queryForObject("SELECT count(*) FROM client WHERE client_id = :id",
@@ -142,37 +161,40 @@ public class DiaryRepository {
     // ==================================================================
 
     /** 새 일지 한 줄 추가 → 발급된 log_id 반환 */
-    public long insertLog(long clientId, LocalDate date, String status, short weatherId, short conditionId,
+    public long insertLog(long clientId, LocalDate date, String status, short weatherId, String temperature, short conditionId,
                           String conditionEtc, String remark, long actorId) {
         MapSqlParameterSource p = new MapSqlParameterSource()
                 .addValue("clientId", clientId)
                 .addValue("date", date)
                 .addValue("status", status)
                 .addValue("weatherId", weatherId)
+                .addValue("temperature", temperature, Types.VARCHAR)
                 .addValue("conditionId", conditionId)
                 .addValue("conditionEtc", conditionEtc, Types.VARCHAR)   // null일 수 있어서 타입을 알려 줌
                 .addValue("remark", remark, Types.VARCHAR)
                 .addValue("actor", actorId);
         Long id = jdbc.queryForObject("INSERT INTO daily_log"
-                + " (client_id, log_date, status, weather_id, condition_id, condition_etc, remark, created_by)"
-                + " VALUES (:clientId, :date, :status, :weatherId, :conditionId, :conditionEtc, :remark, :actor)"
+                + " (client_id, log_date, status, weather_id, temperature, condition_id, condition_etc, remark, created_by)"
+                + " VALUES (:clientId, :date, :status, :weatherId, :temperature, :conditionId, :conditionEtc, :remark, :actor)"
                 + " RETURNING log_id", p, Long.class);                   // RETURNING: 새 번호를 바로 돌려받기
         return id;
     }
 
     /** 기존 일지 내용 수정. markEditor가 true면 수정자(updated_by)도 기록 */
-    public void updateLog(long logId, String status, short weatherId, short conditionId,
+    public void updateLog(long logId, String status, short weatherId, String temperature, short conditionId,
                           String conditionEtc, String remark, long actorId, boolean markEditor) {
         MapSqlParameterSource p = new MapSqlParameterSource()
                 .addValue("id", logId)
                 .addValue("status", status)
                 .addValue("weatherId", weatherId)
+                .addValue("temperature", temperature, Types.VARCHAR)
                 .addValue("conditionId", conditionId)
                 .addValue("conditionEtc", conditionEtc, Types.VARCHAR)
                 .addValue("remark", remark, Types.VARCHAR)
                 .addValue("actor", actorId);
         String editor = markEditor ? ", updated_by = :actor" : "";
-        jdbc.update("UPDATE daily_log SET status = :status, weather_id = :weatherId, condition_id = :conditionId,"
+        jdbc.update("UPDATE daily_log SET status = :status, weather_id = :weatherId, temperature = :temperature,"
+                + " condition_id = :conditionId,"
                 + " condition_etc = :conditionEtc, remark = :remark, updated_at = now()" + editor
                 + " WHERE log_id = :id", p);
     }
@@ -182,8 +204,27 @@ public class DiaryRepository {
         jdbc.update("DELETE FROM activity_record WHERE log_id = :id", new MapSqlParameterSource("id", logId));
     }
 
+    /** 그 일지의 추가 항목 값 전부 삭제 */
+    public void deleteExtras(long logId) {
+        jdbc.update("DELETE FROM daily_log_extra WHERE log_id = :id", new MapSqlParameterSource("id", logId));
+    }
+
+    /** 추가 항목 값 여러 개를 한 번에 추가 */
+    public void insertExtras(long logId, Map<Long, String> values) {
+        if (values.isEmpty()) {
+            return;
+        }
+        SqlParameterSource[] batch = values.entrySet().stream()
+                .map(e -> new MapSqlParameterSource()
+                        .addValue("logId", logId)
+                        .addValue("fieldId", e.getKey())
+                        .addValue("value", e.getValue()))
+                .toArray(SqlParameterSource[]::new);
+        jdbc.batchUpdate("INSERT INTO daily_log_extra (log_id, field_id, value) VALUES (:logId, :fieldId, :value)", batch);
+    }
+
     /**
-     * 일지 한 줄 삭제. 활동(activity_record)·연결 테이블(record_*)·소식 이력(log_history)은
+     * 일지 한 줄 삭제. 활동(activity_record)·연결 테이블(record_*)·소식 이력(log_history)·추가 항목 값(daily_log_extra)은
      * 모두 ON DELETE CASCADE라 함께 지워진다. 지운 줄 수를 돌려준다
      */
     public int deleteLog(long logId) {
@@ -229,7 +270,7 @@ public class DiaryRepository {
         long updatedBy = rs.getLong("updated_by");
         Long updatedByOrNull = rs.wasNull() ? null : updatedBy;     // NULL이면 null로
         return new LogRow(rs.getLong("log_id"), rs.getLong("client_id"), rs.getObject("log_date", LocalDate.class),
-                rs.getString("status"), rs.getShort("weather_id"), rs.getShort("condition_id"),
+                rs.getString("status"), rs.getShort("weather_id"), rs.getString("temperature"), rs.getShort("condition_id"),
                 rs.getString("condition_etc"), rs.getString("remark"), rs.getLong("created_by"), updatedByOrNull,
                 rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class));
     }
